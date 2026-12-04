@@ -182,6 +182,57 @@ def gravar_bytes(caminho, dados):
     os.replace(tmp, caminho)
 
 
+# Falhas de rede que valem outra tentativa num download: conexão que cai no meio ("IncompleteRead", o ChunkedEncodingError do requests),
+# tempo esgotado, conexão recusada. Em 4/12/2026 o arquivo proposicoesAutores-2026.csv da Câmara parou em 15,6 de 17,6 MB no runner, o
+# votos.py (passo obrigatório) caiu e nada foi publicado naquele dia; o mesmo arquivo baixou inteiro, daqui, em 11 s.
+ERROS_DE_REDE = (requests.ConnectionError, requests.Timeout, requests.exceptions.ChunkedEncodingError,
+                 requests.exceptions.ContentDecodingError)
+
+
+class DownloadIncompleto(Exception):
+    """O servidor disse um tamanho (Content-Length) e chegou menos que isso."""
+
+
+def baixar(url, caminho, tentativas=4, timeout=300, espera=5, dormir=time.sleep):
+    """Baixa `url` para `caminho` sem nunca deixar arquivo pela metade: escreve em nome + ".tmp", confere o tamanho com o Content-Length
+    (quando o servidor o manda e não comprime a resposta) e só então troca de uma vez. Conexão que cai, tempo esgotado e HTTP 429/5xx tentam
+    de novo, com espera crescente (espera, 2×, 4×…). Erro de HTTP que não é 429/5xx (404, 403) não adianta repetir: levanta na hora.
+    Devolve o caminho; se todas as tentativas falharem, levanta a última falha, com o motivo."""
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+    tmp = caminho.with_name(caminho.name + ".tmp")
+    ultimo = None
+    for n in range(tentativas):
+        try:
+            with sessao.get(url, stream=True, timeout=timeout, headers={"Accept": "*/*"}) as r:
+                if r.status_code == 429 or r.status_code >= 500:
+                    raise requests.HTTPError(motivo_http(r), response=r)
+                r.raise_for_status()
+                esperado = r.headers.get("Content-Length") if not r.headers.get("Content-Encoding") else None
+                recebido = 0
+                with open(tmp, "wb") as f:
+                    for bloco in r.iter_content(1 << 20):
+                        f.write(bloco)
+                        recebido += len(bloco)
+            if esperado is not None and recebido != int(esperado):
+                raise DownloadIncompleto(f"chegaram {recebido} de {esperado} bytes")
+            os.replace(tmp, caminho)
+            return caminho
+        except requests.HTTPError as e:
+            if e.response is None or not (e.response.status_code == 429 or e.response.status_code >= 500):
+                if tmp.exists():
+                    tmp.unlink()
+                raise
+            ultimo = e
+        except (*ERROS_DE_REDE, DownloadIncompleto) as e:
+            ultimo = e
+        if tmp.exists():
+            tmp.unlink()
+        if n < tentativas - 1:
+            print(f"   {caminho.name}: {type(ultimo).__name__} ({str(ultimo)[:160]}); nova tentativa em {espera * 2 ** n} s", flush=True)
+            dormir(espera * 2 ** n)
+    raise RuntimeError(f"download falhou depois de {tentativas} tentativas ({type(ultimo).__name__}: {str(ultimo)[:200]}): {url}")
+
+
 # ---------------------------------------------------------------- coleta
 
 def lista_deputados():

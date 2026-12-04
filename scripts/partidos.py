@@ -123,19 +123,9 @@ def obter(tipo, ano, ano_atual):
         if not velho:
             return caminho
     print(f"   baixando {caminho.name}", flush=True)
-    BULK.mkdir(parents=True, exist_ok=True)
-    tmp = caminho.with_suffix(".tmp")
     try:
-        with coleta.sessao.get(URL.format(tipo=tipo, ano=ano), stream=True, timeout=300,
-                               headers={"Accept": "*/*"}) as r:
-            r.raise_for_status()
-            with open(tmp, "wb") as f:
-                for bloco in r.iter_content(1 << 20):
-                    f.write(bloco)
-        os.replace(tmp, caminho)   # atômico: download interrompido não vira cache
+        coleta.baixar(URL.format(tipo=tipo, ano=ano), caminho)   # atômico e com nova tentativa (ver coleta.baixar)
     except Exception as e:
-        if tmp.exists():
-            tmp.unlink()
         if caminho.exists():       # falhou ao atualizar: segue com o que há
             print(f"   AVISO: não consegui atualizar {caminho.name} ({type(e).__name__}); uso o que há")
             return caminho

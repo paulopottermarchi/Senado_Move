@@ -44,6 +44,7 @@ from coleta import API, CACHE, DADOS, ENTRADAS, Limitador, ler_cache, gravar_cac
 import objetivos
 import resumos
 import wikipedia   # a mesma sessão com User-Agent identificado e espera entre pedidos (o Wikidata exige UA com contato)
+import xlsx_lite   # a planilha da série histórica do Tesouro, quando a API dele falha (ver tesouro_planilha)
 
 SAIDA = DADOS / "contexto"
 CACHE_C = CACHE / "contexto"
@@ -250,6 +251,84 @@ def tesouro(codigo, real):
     return {"pontos": pontos, "unidade": "R$ milhões", "nome": nome}
 
 
+# Reserva da API do Tesouro: a planilha "Resultado do Tesouro Nacional - Série Histórica - Mensal", achada pelo catálogo de dados do próprio
+# Tesouro (CKAN do Tesouro Transparente, que dá o endereço do arquivo do mês). A API respondeu 503 de 7/11/2026 até o fim de novembro e, desde
+# então, 404 "Serviço não encontrado" (também do Brasil); a planilha voltou ao catálogo em 27/11/2026 com dados até out/2026.
+# Conferido em 4/12/2026: a despesa da tabela 1.1 é a série da API (356 meses, diferença mediana de R$ 0,17 milhão; só os meses de 2026 foram
+# revistos, até R$ 100 milhões), e a tabela 1.1-A, corrigida pelo IPCA pelo próprio Tesouro, dá o mesmo crescimento real de 12 meses que a
+# conta do site com o IPCA do IBGE (diferença máxima de 0,0012 ponto percentual).
+URL_CKAN_TES = "https://www.tesourotransparente.gov.br/ckan/api/3/action/package_show"
+PACOTE_RTN = "resultado-do-tesouro-nacional"
+LINHAS_RTN = {"despesa": "4. DESPESA TOTAL",
+              "primario": "5. RESULTADO PRIMÁRIO GOVERNO CENTRAL - ACIMA DA LINHA",
+              "nominal": "10. RESULTADO NOMINAL DO GOVERNO CENTRAL"}
+MESES_ABREV = {"jan": 1, "fev": 2, "mar": 3, "abr": 4, "mai": 5, "jun": 6, "jul": 7, "ago": 8, "set": 9, "out": 10, "nov": 11, "dez": 12}
+
+
+def tesouro_planilha():
+    """Os bytes da planilha da série histórica do RTN. Guardada em cache/contexto/rtn.xlsx com o endereço e a data do recurso no catálogo:
+    só é baixada de novo quando o Tesouro publica outra (uma vez por mês). Recurso que não se acha, ou mais de um, levanta."""
+    pac = buscar(URL_CKAN_TES, {"id": PACOTE_RTN})
+    recs = [r for r in (pac.get("result") or {}).get("resources") or []
+            if (r.get("format") or "").upper() == "XLSX" and "rie Hist" in (r.get("name") or "") and "Mensal" in (r.get("name") or "")]
+    if len(recs) != 1:
+        raise Aborta(f"catálogo do Tesouro: {len(recs)} planilhas 'Série Histórica - Mensal' no pacote {PACOTE_RTN} (esperada 1)")
+    rec = recs[0]
+    arq, meta = CACHE_C / "rtn.xlsx", CACHE_C / "rtn_planilha.json"
+    m = ler_cache(meta) or {}
+    if not (arq.exists() and m.get("url") == rec["url"] and m.get("modificado") == rec.get("last_modified")):
+        print(f"   baixando a planilha do RTN ({rec['url'].rsplit('/', 1)[-1]})", flush=True)
+        coleta.baixar(rec["url"], arq, timeout=120)
+        gravar_cache(meta, {"url": rec["url"], "modificado": rec.get("last_modified"), "baixadoEm": HOJE.isoformat()})
+    return arq.read_bytes()
+
+
+def series_da_planilha(abas):
+    """Despesa, primário (acima da linha) e nominal da tabela 1.1-A da série histórica do RTN: R$ milhões corrigidos pelo IPCA pelo próprio
+    Tesouro, a preços do mês escrito no cabeçalho ("Valores de Out/2026 - IPCA"). Mesmo formato de tesouro(), com `origem` e `mesBase`.
+    Aborta se a tabela mudar de forma: tabela ou linha que sumiu, cabeçalho sem o mês-base, despesa que não termina no mês-base, ou o valor
+    corrigido do mês-base diferente do valor corrente da tabela 1.1 (no mês-base os dois são o mesmo número)."""
+    if "1.1-A" not in abas or "1.1" not in abas:
+        raise Aborta("planilha do RTN sem as tabelas 1.1 e 1.1-A")
+
+    def colunas(tab):
+        cab = next((l for l in tab if l and l[0] == "Discriminação"), None)
+        if cab is None:
+            raise Aborta("planilha do RTN: a tabela não tem a linha 'Discriminação' (cabeçalho das datas)")
+        datas = []
+        for v in cab[1:]:
+            d = (date(1899, 12, 30) + timedelta(days=int(v))) if isinstance(v, float) else None
+            if d is not None and d.day != 1:
+                raise Aborta(f"planilha do RTN: coluna de data que não é 1º do mês ({d})")
+            datas.append(d.isoformat() if d else None)
+        return datas
+
+    def linha(tab, datas, rotulo):
+        achadas = [l for l in tab if l and str(l[0] or "").strip().upper().startswith(rotulo)]
+        if len(achadas) != 1:
+            raise Aborta(f"planilha do RTN: {len(achadas)} linhas '{rotulo}' (esperada 1)")
+        l = achadas[0]
+        return str(l[0]).strip(), {d: v for d, v in zip(datas, l[1:]) if d and isinstance(v, float)}
+
+    A, C = abas["1.1-A"], abas["1.1"]
+    cab = next((str(l[0]) for l in A if l and "Valores de" in str(l[0] or "")), "")
+    m = re.search(r"Valores de (\w{3})/(\d{4}) - IPCA", cab)
+    if not m or m[1].lower() not in MESES_ABREV:
+        raise Aborta(f"planilha do RTN: tabela 1.1-A sem o mês-base no cabeçalho ({cab!r})")
+    base = f"{m[2]}-{MESES_ABREV[m[1].lower()]:02d}-01"
+    dA, dC = colunas(A), colunas(C)
+    out = {}
+    for k, rotulo in LINHAS_RTN.items():
+        nome, real = linha(A, dA, rotulo)
+        _, corrente = linha(C, dC, rotulo)
+        if base in real and base in corrente and abs(real[base] - corrente[base]) > 0.5:
+            raise Aborta(f"planilha do RTN: em {base[:7]} (o mês-base) a tabela 1.1-A diz {real[base]:,.1f} e a 1.1 diz {corrente[base]:,.1f} para {nome!r}")
+        out[k] = {"pontos": sorted(real.items()), "unidade": "R$ milhões", "nome": nome, "origem": "planilha", "mesBase": base}
+    if out["despesa"]["pontos"][-1][0] != base:
+        raise Aborta(f"planilha do RTN: a despesa termina em {out['despesa']['pontos'][-1][0][:7]}, mas a tabela diz valores de {base[:7]}")
+    return out
+
+
 def proximo_mes(d):
     a, m = int(d[:4]), int(d[5:7])
     return f"{a + (m == 12)}-{1 if m == 12 else m + 1:02d}-01"
@@ -361,7 +440,12 @@ def coletar_grupo(g):
         # NFSP sem desvalorização cambial, fluxo mensal corrente, Governo Federal e Banco Central (= Governo Central): 4639 primário, 4573 nominal
         return {"primarioBC": sgs(4639), "nominalBC": sgs(4573)}
     if g == "tesouro":
-        return {"despesa": tesouro("10.03.1", True), "primario": tesouro("10.04.1", True), "nominal": tesouro("10.09.1", True)}
+        try:
+            return {"despesa": tesouro("10.03.1", True), "primario": tesouro("10.04.1", True), "nominal": tesouro("10.09.1", True)}
+        except Exception as e:      # a API saiu do ar (503 de 7/11/2026, 404 "Serviço não encontrado" desde o fim de novembro): a planilha
+            aviso(f"API de Séries Temporais do Tesouro sem resposta ({type(e).__name__}: {str(e)[:160]}); "
+                  "usando a planilha da série histórica do Resultado do Tesouro Nacional, do catálogo de dados do Tesouro")
+            return series_da_planilha(xlsx_lite.abas(tesouro_planilha()))
     raise ValueError(f"fonte desconhecida: {g}")
 
 
@@ -432,8 +516,16 @@ def checar_tesouro(S):
         checar_serie(nome, S[k]["pontos"], "M", -1_500_000, 1_500_000)
     for k, esperado in (("despesa", "Despesa total"), ("primario", "Resultado Primário - Governo Central"),
                         ("nominal", "Resultado Nominal do Governo Central")):
-        if S[k]["nome"] != esperado:
+        if S[k].get("origem") == "planilha":      # o nome é o rótulo da linha da tabela 1.1-A, já conferido em series_da_planilha
+            if not S[k]["nome"].upper().startswith(LINHAS_RTN[k]):
+                raise Aborta(f"Tesouro (planilha): a linha {S[k]['nome']!r} não é '{LINHAS_RTN[k]}'")
+        elif S[k]["nome"] != esperado:
             raise Aborta(f"Tesouro: o nome da série mudou ({S[k]['nome']!r}, esperado {esperado!r})")
+
+
+def mes_base_tesouro(serie):
+    """O mês a cujos preços a série do Tesouro está corrigida: o da planilha vem escrito nela; o da API é o último mês da série."""
+    return (serie.get("mesBase") or serie["pontos"][-1][0])
 
 
 # O resultado do Governo Central pelo Banco Central: o nome e a unidade como o conjunto de dados aberto do BC os escreve (conferidos em 13/11/2026).
@@ -482,7 +574,7 @@ def conferir_nominal_com_tesouro(S, idx, nom_bc):
     if "nominal" not in S or not S["nominal"].get("pontos"):
         return 0
     tes = dict(S["nominal"]["pontos"])
-    base_t = max(tes)
+    base_t = mes_base_tesouro(S["nominal"])    # na planilha o nominal acaba um mês antes do mês-base da correção
     if base_t not in idx:
         return 0
     comuns = [d for d in sorted(tes) if d in nom_bc and d in idx]
@@ -576,8 +668,18 @@ def fonte_sgs(cod):
 FONTE_TES = {"nome": "Tesouro Nacional — API de Séries Temporais (Resultado do Tesouro Nacional, tema 10)",
              "url": "https://www.tesourotransparente.gov.br/temas/estatisticas-fiscais-e-planejamento/resultado-do-tesouro-nacional-rtn",
              "api": "https://apiapex.tesouro.gov.br/aria/v1/series-temporais/docs"}
+FONTE_TES_PLANILHA = {"nome": "Tesouro Nacional — Resultado do Tesouro Nacional, série histórica mensal (tabela 1.1-A, catálogo de dados do Tesouro Transparente)",
+                      "url": f"https://www.tesourotransparente.gov.br/ckan/dataset/{PACOTE_RTN}",
+                      "api": f"{URL_CKAN_TES}?id={PACOTE_RTN}"}
 ANOT_FGTS = {"data": "2012-03-01", "texto": "A partir de 1/3/2012 a despesa inclui recursos de complementação do FGTS e as despesas feitas com recursos dessa contribuição.",
              "fonte": "Resultado do Tesouro Nacional, nota 2 da série histórica", "url": FONTE_TES["url"]}
+
+
+def fonte_e_deflator_tesouro(serie):
+    """A fonte e quem corrigiu pelo IPCA, conforme a série do Tesouro veio da API ou da planilha da série histórica."""
+    if serie.get("origem") == "planilha":
+        return FONTE_TES_PLANILHA, "corrigido pelo próprio Tesouro: tabela 1.1-A da série histórica do Resultado do Tesouro Nacional"
+    return FONTE_TES, "calculado pela própria API do Tesouro (correcao_ipca=true)"
 
 
 def bloco_ipca(S, br):
@@ -627,7 +729,8 @@ def bloco_despesa(S, br):
     checar_tesouro(S)
     checar_ibge(S)
     pib = S["pib4t"]["pontos"]
-    mes_base = S["despesa"]["pontos"][-1][0][:7]
+    mes_base = mes_base_tesouro(S["despesa"])[:7]
+    fonte_tes, quem = fonte_e_deflator_tesouro(S["despesa"])
     # soma de 12 meses (R$ do último mês da série) e crescimento real; mesmo critério do PIB (4 trimestres terminados no trimestre):
     # só os meses de fim de trimestre
     desp_cresc = variacao_12m_da_soma(soma_12m(S["despesa"]["pontos"]))
@@ -637,8 +740,8 @@ def bloco_despesa(S, br):
         "titulo": "Despesa do governo e crescimento do PIB",
         "definicao": "Despesa total do Governo Central (pagamento efetivo, Tesouro Nacional) corrigida pelo IPCA para reais de "
                      f"{mes_base[5:]}/{mes_base[:4]}: crescimento da soma de 12 meses sobre os 12 meses anteriores, ao lado do crescimento do PIB em 4 trimestres.",
-        "fontes": [FONTE_TES, fonte_ibge(5932, 6562)], "referencia": desp_trim[-1][0], "unidade": "%",
-        "deflator": {"indice": "IPCA", "mesBase": mes_base, "quem": "calculado pela própria API do Tesouro (correcao_ipca=true)"},
+        "fontes": [fonte_tes, fonte_ibge(5932, 6562)], "referencia": desp_trim[-1][0], "unidade": "%",
+        "deflator": {"indice": "IPCA", "mesBase": mes_base, "quem": quem},
         "janelaComum": list(janela),
         "series": [{"id": "despesa", "nome": "Despesa total do Governo Central, real (soma de 12 meses)", "unidade": "%", "freq": "T",
                     "pontos": pontos_json([(d, v) for d, v in desp_trim if janela[0] <= d <= janela[1]], 2)},
@@ -701,7 +804,7 @@ def bloco_resultado_bc(S, br):
     # o primário do Tesouro (acima da linha) no último mês que as duas fontes têm, em valores correntes: o leitor vê que as medidas diferem e quanto
     if conferidos and "primario" in S and S["primario"].get("pontos"):
         tes = dict(S["primario"]["pontos"])
-        base_t = max(tes)
+        base_t = mes_base_tesouro(S["primario"])
         comuns = sorted(d for d in tes if d in dict(prim) and d in idx and base_t in idx)
         if comuns:
             m = comuns[-1]
@@ -713,7 +816,8 @@ def bloco_resultado_bc(S, br):
 def bloco_resultado_tesouro(S, br):
     """Versão de reserva: a do Tesouro, como a página mostrava até 13/11/2026. Entra quando o Banco Central não tem dado recente (ver escolher_versao)."""
     checar_tesouro(S)
-    mes_base = S["despesa"]["pontos"][-1][0][:7]
+    mes_base = mes_base_tesouro(S["despesa"])[:7]
+    fonte_tes, quem = fonte_e_deflator_tesouro(S["despesa"])
     prim12 = soma_12m(S["primario"]["pontos"])
     nom12 = soma_12m(S["nominal"]["pontos"])
     return {
@@ -724,8 +828,8 @@ def bloco_resultado_tesouro(S, br):
                      "de outro jeito e pode diferir do que o Banco Central apura.",
         "medida": "tesouro",
         "legendas": {"primario": "Resultado primário (acima da linha, Tesouro)", "nominal": "Resultado nominal (abaixo da linha, Banco Central, publicado pelo Tesouro)"},
-        "fontes": [FONTE_TES], "referencia": prim12[-1][0], "unidade": "R$ milhões",
-        "deflator": {"indice": "IPCA", "mesBase": mes_base, "quem": "calculado pela própria API do Tesouro (correcao_ipca=true)"},
+        "fontes": [fonte_tes], "referencia": prim12[-1][0], "unidade": "R$ milhões",
+        "deflator": {"indice": "IPCA", "mesBase": mes_base, "quem": quem},
         "series": [{"id": "primario", "nome": "Resultado primário, soma de 12 meses", "unidade": "R$ milhões", "freq": "M", "pontos": pontos_json(prim12, 1)},
                    {"id": "nominal", "nome": "Resultado nominal, soma de 12 meses", "unidade": "R$ milhões", "freq": "M", "pontos": pontos_json(nom12, 1)}],
         "ultimo": {"primario": fato_variacao(prim12, "R$ milhões"), "nominal": fato_variacao(nom12, "R$ milhões")},
@@ -880,6 +984,87 @@ def testar_resultado_bc():
     return ok
 
 
+def testar_planilha_tesouro():
+    """A reserva da API do Tesouro: a tabela 1.1-A da série histórica, lida de uma planilha inventada no formato da de verdade (out/2026).
+    Devolve quantas verificações passaram."""
+    from unittest import mock
+    ok = 0
+
+    def igual(a, b, msg):
+        nonlocal ok
+        assert a == b, f"{msg}: {a!r} != {b!r}"
+        ok += 1
+
+    def recusa(abas, trecho, msg):
+        nonlocal ok
+        try:
+            series_da_planilha(abas)
+        except Aborta as e:
+            assert trecho in str(e), f"{msg}: a mensagem não diz {trecho!r}: {e}"
+            ok += 1
+            return
+        raise AssertionError(f"{msg}: deveria ter recusado")
+
+    meses = []
+    d = "2024-01-01"
+    while d <= "2026-10-01":
+        meses.append(d)
+        d = proximo_mes(d)
+    serial = [float((date.fromisoformat(m) - date(1899, 12, 30)).days) for m in meses]
+    idx = indice_ipca([(m, 0.5) for m in meses])
+    base = "2026-10-01"
+    desp = {m: 200000.0 + i for i, m in enumerate(meses)}
+    prim = {m: -1000.0 - i for i, m in enumerate(meses)}
+    nom = {m: -100000.0 - i for i, m in enumerate(meses) if m < base}     # o nominal (do BC) chega um mês depois: a linha acaba em setembro
+
+    def tabela(titulo, unidade, corrigida, tira=None, base_corr=base):
+        f = (lambda m: idx[base_corr] / idx[m]) if corrigida else (lambda m: 1.0)
+        linhas = [["Voltar"], [titulo], [unidade], [], ["Discriminação", *serial]]
+        for rot, s in (("4. DESPESA TOTAL", desp), ("5. RESULTADO PRIMÁRIO GOVERNO CENTRAL - ACIMA DA LINHA (3 - 4)", prim),
+                       ("10. RESULTADO NOMINAL DO GOVERNO CENTRAL (8 + 9) 8/", nom)):
+            if rot != tira:
+                linhas.append([rot, *[(s[m] * f(m)) if m in s else None for m in meses]])
+        return linhas
+
+    def abas(**troca):
+        a = {"1.1": tabela("Tabela 1.1. Resultado Primário do Governo Central", "R$ Milhões - Valores Correntes ", False),
+             "1.1-A": tabela("Tabela 1.1-A Resultado Primário do Governo Central", "R$ Milhões - Valores de Out/2026 - IPCA", True)}
+        a.update(troca)
+        return a
+
+    S = series_da_planilha(abas())
+    igual((S["despesa"]["origem"], S["despesa"]["mesBase"], S["despesa"]["pontos"][-1][0], S["nominal"]["pontos"][-1][0]),
+          ("planilha", base, base, "2026-09-01"), "lê a 1.1-A: despesa até o mês-base, nominal um mês antes, origem marcada")
+    igual(round(S["despesa"]["pontos"][0][1], 6), round(desp["2024-01-01"] * idx[base] / idx["2024-01-01"], 6), "os valores são os corrigidos (1.1-A)")
+    igual((fonte_e_deflator_tesouro(S["despesa"])[0]["url"].endswith(PACOTE_RTN), mes_base_tesouro(S["nominal"])), (True, base),
+          "fonte e mês-base da planilha")
+    checar_tesouro(S)
+    ok += 1
+    recusa(abas(**{"1.1-A": tabela("Tabela 1.1-A", "R$ Milhões - Valores Correntes", True)}), "mês-base", "cabeçalho sem o mês-base")
+    recusa(abas(**{"1.1-A": tabela("Tabela 1.1-A", "R$ Milhões - Valores de Out/2026 - IPCA", True, tira="4. DESPESA TOTAL")}),
+           "0 linhas '4. DESPESA TOTAL'", "linha que sumiu")
+    recusa(abas(**{"1.1-A": tabela("Tabela 1.1-A", "R$ Milhões - Valores de Set/2026 - IPCA", True, base_corr="2026-09-01")}), "termina em 2026-10",
+           "despesa que não termina no mês-base")
+    errada = tabela("Tabela 1.1-A", "R$ Milhões - Valores de Out/2026 - IPCA", True)
+    errada[5][-1] += 10
+    recusa(abas(**{"1.1-A": errada}), "a tabela 1.1-A diz", "no mês-base o corrigido tem de ser o corrente")
+    recusa({"1.1": abas()["1.1"]}, "sem as tabelas", "planilha sem a 1.1-A")
+
+    # a conferência do nominal do BC usa o mês-base da planilha, não o último mês da linha (aqui um mês antes): sem isso, divergiria em todos
+    bc = {m: -v for m, v in nom.items()}       # NFSP: positivo = déficit
+    Sb = {"nominal": S["nominal"], "ipcaMes": {"pontos": [(m, 0.5) for m in meses]}}
+    igual(conferir_nominal_com_tesouro(Sb, idx, {m: -v for m, v in bc.items()}), len(nom), "nominal do BC confere com o da planilha")
+
+    # a API do Tesouro falha: o grupo cai na planilha, sem rede (tesouro e tesouro_planilha trocados)
+    def api_fora(*a, **k):
+        raise RuntimeError("falhou após 5 tentativas (HTTP 404, 'Serviço não encontrado'): resultado-fiscal")
+    with mock.patch(f"{__name__}.tesouro", api_fora), mock.patch(f"{__name__}.tesouro_planilha", lambda: b"planilha"), \
+            mock.patch.object(xlsx_lite, "abas", lambda dados: abas()):
+        G = coletar_grupo("tesouro")
+    igual((G["despesa"]["origem"], G["despesa"]["mesBase"]), ("planilha", base), "API fora: o grupo do Tesouro vem da planilha")
+    return ok
+
+
 def testar():
     """python scripts/contexto.py --teste: a regra "cada fonte falha sozinha", com fontes e blocos falsos (sem rede)."""
     import tempfile
@@ -976,6 +1161,7 @@ def testar():
     igual(coleta_por_grupo({"_coleta": {"ibge": "2026-11-07"}, "coletadoEm": "2026-11-07", "despesa": {}, "primario": {}, "nominal": {}}), {},
           "fonte com as séries mas sem data própria não conta (nem a do IBGE incompleto)")
     ok += testar_resultado_bc()
+    ok += testar_planilha_tesouro()
 
     class R:
         def __init__(self, texto):
