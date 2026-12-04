@@ -66,16 +66,16 @@ def arquivo(tipo, ano, atualizar=False):
     if caminho.exists() and not (atualizar and ano == datetime.now().year):
         return caminho
     print(f"   baixando {caminho.name}", flush=True)
-    BULK.mkdir(parents=True, exist_ok=True)
-    tmp = caminho.with_suffix(".tmp")
-    with coleta.sessao.get(URL.format(tipo=tipo, ano=ano), stream=True, timeout=300,
-                           headers={"Accept": "*/*"}) as r:
-        r.raise_for_status()
-        with open(tmp, "wb") as f:
-            for bloco in r.iter_content(1 << 20):
-                f.write(bloco)
-    os.replace(tmp, caminho)  # atômico: download interrompido não vira cache
-    return caminho
+    try:
+        # atômico e com nova tentativa: conexão que cai no meio não vira cache nem derruba a rodada na 1ª vez (4/12/2026)
+        return coleta.baixar(URL.format(tipo=tipo, ano=ano), caminho)
+    except Exception as e:
+        if not caminho.exists():
+            raise
+        # só o ano corrente é rebaixado: sem ele hoje, fica a cópia de ontem e a rodada segue (e diz)
+        txt = f"{caminho.name} não foi atualizado ({e}); fica a cópia anterior, de {datetime.fromtimestamp(caminho.stat().st_mtime):%d/%m/%Y %H:%M}"
+        print(f"::warning title=votos.py::{txt}" if os.environ.get("GITHUB_ACTIONS") else f"   AVISO: {txt}", flush=True)
+        return caminho
 
 
 def linhas(tipo, anos, atualizar=False):
